@@ -1,7 +1,4 @@
 .env
-
-node_modules
-
-logs
-
-!env.example
+!.env.example
+node_modules/
+logs/
