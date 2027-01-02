@@ -101,9 +101,9 @@ async function resolveSafeSandboxTarget(
 async function main() {
   await fs.mkdir(SANDBOX_ROOT, { recursive: true });
 
-  const baseUrl = process.env.ROUTER_BASE_URL ?? "http://127.0.0.1:4000/v1";
+  const baseUrl = process.env.ROUTER_BASE_URL ?? "http://localhost:3000/v1";
   const apiKey = process.env.ROUTER_API_KEY ?? "local-9router";
-  const model = process.env.ROUTER_MODEL ?? "free-default";
+  const model = process.env.ROUTER_MODEL ?? "Kurisu";
 
   const harness = new AgentHarness({
     baseUrl,
@@ -114,6 +114,7 @@ async function main() {
     maxContextChars: 20_000,
   });
 
+  harness.registerTool(createReadFileTool(SANDBOX_ROOT));
   harness.registerTool({
     name: "list_dir",
     description:
@@ -153,7 +154,8 @@ async function main() {
         return `[FILE] ${entry.name}`;
       });
 
-      const header = `dir: ${path.relative(SANDBOX_ROOT, targetDir) || "."}`;
+      const sandboxReal = await fs.realpath(SANDBOX_ROOT);
+      const header = `dir: ${path.relative(sandboxReal, targetDir) || "."}`;
       const suffix =
         entries.length > 200
           ? `\n...(${entries.length - 200} more entries truncated)`
@@ -161,6 +163,13 @@ async function main() {
       return `${header}\n${lines.join("\n") || "(empty)"}${suffix}`;
     },
   });
+
+  const goal =
+    process.argv.slice(2).join(" ").trim() ||
+    "Gunakan list_dir untuk melihat isi ./sandbox, lalu baca catatan.txt dan ringkas isinya.";
+
+  const answer = await harness.run(goal);
+  console.log("\n=== FINAL ANSWER ===\n" + answer);
 }
 
 main().catch((err) => {
