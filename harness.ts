@@ -1,4 +1,5 @@
 import { Agent } from "undici";
+import type { JsonlRunLogger } from "./logger.js";
 
 export type ToolCall = {
   id: string;
@@ -29,6 +30,7 @@ export type HarnessConfig = {
   maxToolOutputChars?: number;
   maxContextChars?: number;
   timeoutMs?: number;
+  logger?: JsonlRunLogger;
 };
 
 const routerDispatcher = new Agent({
@@ -36,6 +38,12 @@ const routerDispatcher = new Agent({
   bodyTimeout: 120_000,
 });
 
+type AssistantMessage = Extract<Message, { role: "assistant" }>;
+
+type RouterCallResult = {
+  message: AssistantMessage;
+  status: number;
+};
 export class AgentHarness {
   private tools = new Map<string, ToolSpec>();
 
@@ -62,9 +70,7 @@ export class AgentHarness {
     }
   }
 
-  private parseSseToMessage(
-    rawText: string,
-  ): Message & { tool_calls?: ToolCall[] } {
+  private parseSseToMessage(rawText: string): AssistantMessage {
     let content = "";
     const callsByIndex = new Map<number, ToolCall>();
 
@@ -116,7 +122,10 @@ export class AgentHarness {
       }
     }
 
-    const toolCalls = [...callsByIndex.values()];
+    const toolCalls = [...callsByIndex.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v);
+
     return {
       role: "assistant",
       content: content || null,
@@ -124,7 +133,7 @@ export class AgentHarness {
     };
   }
 
-  private async call9Router(messages: Message[]) {
+  private async call9Router(messages: Message[]): Promise<RouterCallResult> {
     const url = `${this.config.baseUrl.replace(/\/+$/, "")}/chat/completions`;
     const tools = [...this.tools.values()].map((t) => ({
       type: "function",
@@ -168,15 +177,18 @@ export class AgentHarness {
       trimmed.startsWith("data:") ||
       res.headers.get("content-type")?.includes("text/event-stream")
     ) {
-      return this.parseSseToMessage(rawText);
+      return {
+        message: this.parseSseToMessage(rawText),
+        status: res.status,
+      };
     }
 
     const json = JSON.parse(rawText) as {
-      choices?: Array<{ message?: Message & { tool_calls?: ToolCall[] } }>;
+      choices?: Array<{ message?: AssistantMessage }>;
     };
     const message = json.choices?.[0]?.message;
     if (!message) throw new Error("9Router returned empty choices[0].message");
-    return message;
+    return { message, status: res.status };
   }
 
   async run(
@@ -191,81 +203,195 @@ export class AgentHarness {
     const maxSteps = this.config.maxSteps ?? 4;
     const maxOutputChars = this.config.maxToolOutputChars ?? 3_000;
 
-    for (let step = 1; step <= maxSteps; step++) {
-      this.trimOldToolOutputs(messages);
-      const charsBefore = this.approxChars(messages);
+    const logger = this.config.logger;
+    const runStartedAt = performance.now();
+    let stepsUsed = 0;
 
-      console.log(
-        `[step ${step}/${maxSteps}] model=${this.config.model} ctx_chars=${charsBefore}`,
-      );
-      const assistantMsg = await this.call9Router(messages);
-      messages.push(assistantMsg);
+    logger?.log({
+      event: "run_start",
+      model: this.config.model,
+      max_steps: maxSteps,
+      goal_chars: goal.length,
+    });
 
-      const calls = assistantMsg.tool_calls ?? [];
-      if (calls.length === 0) {
-        return assistantMsg.content ?? "";
-      }
+    try {
+      for (let step = 1; step <= maxSteps; step++) {
+        stepsUsed = step;
+        this.trimOldToolOutputs(messages);
+        const charsBefore = this.approxChars(messages);
 
-      for (const call of calls) {
-        const fnName = call.function?.name ?? "";
-        const rawArgs = call.function?.arguments ?? "{}";
         console.log(
-          `  -> tool_call id=${call.id} name=${fnName} args=${rawArgs}`,
+          `[step ${step}/${maxSteps}] model=${this.config.model} ctx_chars=${charsBefore}`,
         );
+        logger?.log({
+          event: "step_start",
+          step,
+          ctx_chars: charsBefore,
+        });
 
-        const spec = this.tools.get(fnName);
-        if (!spec) {
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: `ERROR: Tool "${fnName}" is not registered.`,
+        const llmStart = performance.now();
+        const llmRes = await this.call9Router(messages);
+        const llmLatencyMs = Math.round(performance.now() - llmStart);
+        const assistantMsg = llmRes.message;
+        messages.push(assistantMsg);
+
+        const calls = assistantMsg.tool_calls ?? [];
+        logger?.log({
+          event: "llm_response",
+          step,
+          status: llmRes.status,
+          latency_ms: llmLatencyMs,
+          tool_calls_count: calls.length,
+        });
+
+        if (calls.length === 0) {
+          logger?.log({
+            event: "run_end",
+            steps_used: stepsUsed,
+            total_latency_ms: Math.round(performance.now() - runStartedAt),
+            ok: true,
           });
-          continue;
+          return assistantMsg.content ?? "";
         }
 
-        let parsedArgs: Record<string, unknown>;
-        try {
-          const parsed = JSON.parse(rawArgs);
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            throw new Error("Arguments must be a JSON object");
-          }
-          parsedArgs = parsed as Record<string, unknown>;
-        } catch (err) {
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: `ERROR: Invalid JSON arguments (${err instanceof Error ? err.message : String(err)})`,
-          });
-          continue;
-        }
-
-        try {
-          const rawOutput = await spec.execute(parsedArgs);
-          const clipped =
-            rawOutput.length > maxOutputChars
-              ? `${rawOutput.slice(0, maxOutputChars)}\n...[truncated]`
-              : rawOutput;
-
+        for (const call of calls) {
+          const fnName = call.function?.name ?? "";
+          const rawArgs = call.function?.arguments ?? "{}";
           console.log(
-            `  <- tool_result chars=${rawOutput.length} (sent=${clipped.length})`,
+            `  -> tool_call id=${call.id} name=${fnName} args=${rawArgs}`,
           );
-          messages.push({
-            role: "tool",
+          logger?.log({
+            event: "tool_call",
+            step,
             tool_call_id: call.id,
-            content: clipped,
+            tool: fnName,
+            args_chars: rawArgs.length,
           });
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          console.warn(`  <- tool_error: ${msg}`);
-          messages.push({
-            role: "tool",
-            tool_call_id: call.id,
-            content: `TOOL_ERROR: ${msg}`,
-          });
+
+          const spec = this.tools.get(fnName);
+          if (!spec) {
+            const errMsg = `Tool "${fnName}" is not registered.`;
+            logger?.log({
+              event: "tool_result",
+              step,
+              tool_call_id: call.id,
+              tool: fnName,
+              ok: false,
+              latency_ms: 0,
+              raw_chars: 0,
+              sent_chars: 0,
+              error: errMsg,
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: `ERROR: ${errMsg}`,
+            });
+            continue;
+          }
+
+          let parsedArgs: Record<string, unknown>;
+          try {
+            const parsed = JSON.parse(rawArgs);
+            if (
+              !parsed ||
+              typeof parsed !== "object" ||
+              Array.isArray(parsed)
+            ) {
+              throw new Error("Arguments must be a JSON object");
+            }
+            parsedArgs = parsed as Record<string, unknown>;
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            logger?.log({
+              event: "tool_result",
+              step,
+              tool_call_id: call.id,
+              tool: fnName,
+              ok: false,
+              latency_ms: 0,
+              raw_chars: rawArgs.length,
+              sent_chars: 0,
+              error: `Invalid JSON arguments (${errMsg})`,
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: `ERROR: Invalid JSON arguments (${errMsg})`,
+            });
+            continue;
+          }
+
+          const toolStart = performance.now();
+          try {
+            const rawOutput = await spec.execute(parsedArgs);
+            const toolLatencyMs = Math.round(performance.now() - toolStart);
+            const clipped =
+              rawOutput.length > maxOutputChars
+                ? `${rawOutput.slice(0, maxOutputChars)}\n...[truncated]`
+                : rawOutput;
+
+            console.log(
+              `  <- tool_result chars=${rawOutput.length} (sent=${clipped.length})`,
+            );
+            logger?.log({
+              event: "tool_result",
+              step,
+              tool_call_id: call.id,
+              tool: fnName,
+              ok: true,
+              latency_ms: toolLatencyMs,
+              raw_chars: rawOutput.length,
+              sent_chars: clipped.length,
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: clipped,
+            });
+          } catch (err) {
+            const toolLatencyMs = Math.round(performance.now() - toolStart);
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn(`  <- tool_error: ${msg}`);
+            logger?.log({
+              event: "tool_result",
+              step,
+              tool_call_id: call.id,
+              tool: fnName,
+              ok: false,
+              latency_ms: toolLatencyMs,
+              raw_chars: 0,
+              sent_chars: 0,
+              error: msg,
+            });
+            messages.push({
+              role: "tool",
+              tool_call_id: call.id,
+              content: `TOOL_ERROR: ${msg}`,
+            });
+          }
         }
       }
-    }
 
-    return "STOPPED: Reached maxSteps without a final response.";
+      logger?.log({
+        event: "run_end",
+        steps_used: stepsUsed,
+        total_latency_ms: Math.round(performance.now() - runStartedAt),
+        ok: false,
+        error: "Reached maxSteps without a final response.",
+      });
+      return "STOPPED: Reached maxSteps without a final response.";
+    } catch (err) {
+      logger?.log({
+        event: "run_end",
+        steps_used: stepsUsed,
+        total_latency_ms: Math.round(performance.now() - runStartedAt),
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      throw err;
+    } finally {
+      await logger?.flush();
+    }
   }
 }
