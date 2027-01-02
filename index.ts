@@ -63,6 +63,41 @@ function createReadFileTool(sandboxRoot: string) {
   };
 }
 
+function isSubPath(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function resolveSafeSandboxTarget(
+  rawRelPath: unknown,
+  allowEmpty = false,
+): Promise<string> {
+  const relInput = typeof rawRelPath === "string" ? rawRelPath.trim() : "";
+  if (!relInput && !allowEmpty) {
+    throw new Error("relative_path is required");
+  }
+  if (relInput.includes("\0")) {
+    throw new Error("Null bytes are not allowed in path");
+  }
+  if (path.isAbsolute(relInput)) {
+    throw new Error("Absolute paths are not allowed");
+  }
+
+  const sandboxReal = await fs.realpath(SANDBOX_ROOT);
+  const candidate = path.resolve(sandboxReal, relInput || ".");
+
+  if (!isSubPath(sandboxReal, candidate)) {
+    throw new Error("Path escapes sandbox root");
+  }
+
+  const targetReal = await fs.realpath(candidate);
+  if (!isSubPath(sandboxReal, targetReal)) {
+    throw new Error("Resolved symlink escapes sandbox root");
+  }
+
+  return targetReal;
+}
+
 async function main() {
   await fs.mkdir(SANDBOX_ROOT, { recursive: true });
 
@@ -79,14 +114,53 @@ async function main() {
     maxContextChars: 20_000,
   });
 
-  harness.registerTool(createReadFileTool(SANDBOX_ROOT));
+  harness.registerTool({
+    name: "list_dir",
+    description:
+      "List files and subdirectories inside ./sandbox (read-only). Defaults to sandbox root.",
+    parameters: {
+      type: "object",
+      properties: {
+        relative_path: {
+          type: "string",
+          description: "Optional relative path inside ./sandbox (default: '.')",
+        },
+      },
+      additionalProperties: false,
+    },
+    execute: async (args) => {
+      const targetDir = await resolveSafeSandboxTarget(
+        args.relative_path,
+        true,
+      );
+      const stat = await fs.stat(targetDir);
+      if (!stat.isDirectory()) {
+        throw new Error("Target is not a directory");
+      }
 
-  const goal =
-    "Baca file catatan.txt di sandbox lalu rangkum isinya dalam 2 kalimat.";
-  const answer = await harness.run(goal);
+      const entries = await fs.readdir(targetDir, { withFileTypes: true });
+      const sorted = entries
+        .sort((a, b) => {
+          if (a.isDirectory() !== b.isDirectory())
+            return a.isDirectory() ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        })
+        .slice(0, 200);
 
-  console.log("\n=== FINAL ANSWER ===");
-  console.log(answer);
+      const lines = sorted.map((entry) => {
+        if (entry.isDirectory()) return `[DIR]  ${entry.name}/`;
+        if (entry.isSymbolicLink()) return `[LINK] ${entry.name}`;
+        return `[FILE] ${entry.name}`;
+      });
+
+      const header = `dir: ${path.relative(SANDBOX_ROOT, targetDir) || "."}`;
+      const suffix =
+        entries.length > 200
+          ? `\n...(${entries.length - 200} more entries truncated)`
+          : "";
+      return `${header}\n${lines.join("\n") || "(empty)"}${suffix}`;
+    },
+  });
 }
 
 main().catch((err) => {
